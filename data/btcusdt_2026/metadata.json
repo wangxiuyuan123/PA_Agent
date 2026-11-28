@@ -1,0 +1,55 @@
+{
+  "symbol": "BTCUSDT",
+  "source": "Binance Public Spot Market Data (data-api.binance.vision, equivalent to TradingView BINANCE:BTCUSDT)",
+  "start_utc": "2026-01-01T00:00:00Z",
+  "downloaded_at_utc": "2026-11-27T23:43:11Z",
+  "columns": [
+    "timestamp_ms",
+    "datetime_utc",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "close_time_ms",
+    "quote_volume",
+    "trades"
+  ],
+  "files": {
+    "1d": {
+      "filename": "BTCUSDT_1d_2026.csv",
+      "bars": 330,
+      "first_utc": "2026-01-01 00:00:00",
+      "last_utc": "2026-11-26 00:00:00",
+      "size_kb": 48.9
+    },
+    "4h": {
+      "filename": "BTCUSDT_4h_2026.csv",
+      "bars": 1985,
+      "first_utc": "2026-01-01 00:00:00",
+      "last_utc": "2026-11-27 16:00:00",
+      "size_kb": 288.7
+    },
+    "1h": {
+      "filename": "BTCUSDT_1h_2026.csv",
+      "bars": 7943,
+      "first_utc": "2026-01-01 00:00:00",
+      "last_utc": "2026-11-27 22:00:00",
+      "size_kb": 1139.2
+    },
+    "15m": {
+      "filename": "BTCUSDT_15m_2026.csv",
+      "bars": 31774,
+      "first_utc": "2026-01-01 00:00:00",
+      "last_utc": "2026-11-27 23:15:00",
+      "size_kb": 4500.1
+    },
+    "5m": {
+      "filename": "BTCUSDT_5m_2026.csv",
+      "bars": 95324,
+      "first_utc": "2026-01-01 00:00:00",
+      "last_utc": "2026-11-27 23:35:00",
+      "size_kb": 13357.7
+    }
+  }
+}

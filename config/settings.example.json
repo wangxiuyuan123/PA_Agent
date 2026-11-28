@@ -13,9 +13,9 @@
     "analysis_bar_count": 100,
     "refresh_interval_ms": 1000,
     "context_warning_threshold_pct": 99999999.0,
-    "last_data_source": "mt5",
+    "last_data_source": "tradingview",
     "last_tradingview_exchange": "OANDA",
-    "last_symbol": "XAUUSDm",
+    "last_symbol": "BTCUSDT",
     "last_timeframe": "15m",
     "decision_flow_auto_play": true,
     "decision_flow_play_seconds": 50,
@@ -27,7 +27,8 @@
     "stream_pane_font_pt": 11,
     "chart_seq_label_font_pt": 11,
     "auto_resume_chart_after_analysis": true,
-    "enable_next_bar_prediction": false
+    "enable_next_bar_prediction": false,
+    "tradingview_exchange": "BINANCE"
   },
   "prompt": {
     "stage2_load_full_strategy_library": false,
@@ -51,9 +52,6 @@
   },
   "pushplus": {
     "enabled": false,
-    "token": ""
-  },
-  "tushare": {
     "token": ""
   }
 }
