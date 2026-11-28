@@ -585,6 +585,14 @@ def continuity_violation_reason(
     if not is_order_plan(decision):
         return None
 
+    # Hard Stop-Order-Only policy (user mandate: no limit/market orders)
+    if str(decision.get("order_type") or "").strip() != "突破单":
+        return f"系统已锁定纯突破单模式：禁止输出{decision.get('order_type')}，仅允许突破单或不下单"
+
+    # Hard 5m low-volatility gate (<0.25% ATR/close)
+    if str(ctx.get("volatility_regime") or "") == "low_vol_wait":
+        return "5m 波动率低于 0.25%（死鱼震荡区）：强制观望不下单"
+
     direction = str(ctx.get("direction") or "neutral")
     always_in = ctx.get("always_in_branch")
     curr_sign = order_direction_sign(str(decision.get("order_direction") or ""))

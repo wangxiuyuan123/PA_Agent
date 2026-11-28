@@ -312,6 +312,40 @@ def detect_recent_spike(frame: Any) -> str | None:
     return None
 
 
+
+# 5m BTCUSDT Stop-Order-Only volatility regime thresholds (validated on 2026 95k 5m bars)
+VOL_5M_MIN_ACTIVE: float = 0.0025   # <0.25%: dead chop -> wait
+VOL_5M_HIGH_TREND: float = 0.0032   # >=0.32%: high-vol trend -> H2/L2 & breakout-PB stop orders
+
+
+def classify_5m_volatility_regime(frame: Any) -> tuple[float | None, str, str]:
+    """Return (atr_pct, regime_id, chinese_directive) for 5m Stop-Order-Only routing."""
+    bars = tuple(getattr(frame, "bars", ()) or ())
+    atr_val = _extract_atr(frame)
+    if not bars or not atr_val or atr_val <= 0:
+        return None, "unknown", "波动率数据不足，默认观望"
+    try:
+        close_p = float(bars[0].close)
+    except (TypeError, ValueError, AttributeError):
+        return None, "unknown", "收盘价无效，默认观望"
+    if close_p <= 0:
+        return None, "unknown", "收盘价无效，默认观望"
+    atr_pct = atr_val / close_p
+    if atr_pct < VOL_5M_MIN_ACTIVE:
+        return atr_pct, "low_vol_wait", (
+            f"ATR占比 {atr_pct*100:.3f}% < 0.25%（低波动死鱼区间）：严禁开单，直接输出不下单（wait）"
+        )
+    if atr_pct < VOL_5M_HIGH_TREND:
+        return atr_pct, "active_range_fade", (
+            f"ATR占比 {atr_pct*100:.3f}% ∈ [0.25%, 0.32%)（活跃震荡）："
+            "仅做高潮假突破反转突破单（刺穿40棒边界+偏离EMA≥2.2ATR+反转棒收归区间，止损≥2.2ATR）"
+        )
+    return atr_pct, "high_vol_trend", (
+        f"ATR占比 {atr_pct*100:.3f}% ≥ 0.32%（高波动单边）："
+        "严禁逆势假突破反手！只做顺 1h+4h 大背景的 H2/L2 二次回调突破单与突破回踩突破单（止损≥2.2ATR）"
+    )
+
+
 def build_trend_context(
     frame: Any,
     trading_direction: str,
@@ -324,6 +358,7 @@ def build_trend_context(
     bg = _aggregate_htf_direction(htf_snapshots) if htf_snapshots else single_tf_bg
     bg_source = "mtf" if htf_snapshots else "single_tf_k41"
 
+    atr_pct, vol_regime, vol_directive = classify_5m_volatility_regime(frame)
     surprise_spike = detect_surprise_bar_spike(frame, lookback=2)
     spike = detect_recent_spike(frame)
     td = trading_direction if trading_direction in ("bullish", "bearish", "neutral") else "neutral"
@@ -365,6 +400,9 @@ def build_trend_context(
         "relationship": relationship,
         "recent_spike": spike,
         "surprise_bar_spike": surprise_spike,
+        "atr_pct": round(atr_pct, 6) if atr_pct is not None else None,
+        "volatility_regime": vol_regime,
+        "volatility_directive": vol_directive,
         "with_trend_rule": _WITH_TREND_ZH.get(td, _WITH_TREND_ZH["neutral"]),
     }
 
@@ -416,6 +454,9 @@ def render_three_window_summary(frame: Any, trend_ctx: dict[str, Any]) -> str:
         + ("（高周期与近期冲突 → 严禁在高周期强阻力正下方追多或在强支撑正上方追空；confidence≤55）" if conflict else "")
     )
     lines.append(f"- **顺势规则**：{trend_ctx.get('with_trend_rule', '')}")
+    if trend_ctx.get("volatility_directive"):
+        lines.append(f"- **5m 波动率闸门与突破单路由**：{trend_ctx['volatility_directive']}")
+    lines.append("- **下单方式铁律**：仅允许输出「突破单」或「不下单」，严禁限价单/市价单；止损≥2.2 ATR，+1.2R平半仓推保本，目标+2.4R。")
     lines.append("")
     lines.append("node 2.2 须按上表填写：同向=高周期共振提高置信；冲突=防范真空测试与假突破，diagnosis_confidence 须≤55。")
     return "\n".join(lines)

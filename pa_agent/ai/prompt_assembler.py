@@ -487,15 +487,15 @@ JSON 字符串内不要用英文双引号强调，改用「」或不用引号。
 - `decision_trace[10.3].reason` 中的入场/止损/目标数字必须与 `decision` 三价一致（勿用未写入 decision 的中间价）
 - 做多：风险点数 = entry − stop，回报点数 = take_profit_price − entry；做空：风险 = stop − entry，回报 = entry − take_profit_price
 - 盈亏比 = 回报 ÷ 风险（程序与界面只认此公式；reasoning 中写的 RR 必须与三价一致，否则校验失败）
-- **无盈亏比上限（模型侧）**：按结构自由定 entry / TP1 / TP2 / stop；**禁止**为凑 RR 而缩小 TP1 或贴噪音止损。程序会在 RR>1.0 时自动向外扩 stop（保持 TP1/TP2 不变）。
+- **无盈亏比上限（模型侧）**：按结构自由定 entry / TP1 / TP2 / stop；**禁止**为凑 RR 而缩小 TP1 或贴噪音止损。保留真实结构止损（不再因 RR>1.0 强行扩宽止损）；高胜率剥头皮允许 RR≥0.5 且须通过交易者方程。
 - **定价顺序（推荐）**：
   1. 定 **entry**（结构位/边界/回撤位或突破极值±跳动）
   2. 定 **take_profit_price（TP1）** 于最近有效结构目标（通道对边、区间对侧、前 swing 等）
   3. 定 **take_profit_price_2（TP2）** 于更远结构目标（Measured Move、通道对边远端、区间翻测等）
   4. 定 **stop_loss_price** 于结构失效位（信号棒/波段极点外 1 跳等）
-  5. 若按结构 stop 算得 RR = 回报÷风险 **> 1.0**：**保持 TP1/TP2 不变**；程序校验时会自动向外扩 stop（模型也可先自行扩 stop）
-  6. 若结构 stop 已是最宽合理位且 RR 仍 > 1.0：程序会自动扩 stop；只要 §10.3 交易者方程通过即可
-  7. 若结构 stop 导致 RR < 1.0：优先**收紧** stop 至更近的结构失效位，或调整 entry；**禁止**向外扩 stop；仍无法 ≥1.0 → reject
+  5. 若按结构 stop 算得 RR = 回报÷风险 **> 1.0**：**严格保留原结构 stop 与 TP1/TP2**，不得人为扩宽止损压低 RR
+  6. 波段/MTR 方案优先保持 RR ≥ 1.5；高胜率剥头皮（预估胜率 ≥65%）允许 RR ∈ [0.5, 1.0)
+  7. 若结构 stop 导致交易者方程（胜率×回报 > 败率×风险）不通过：调整 entry 或 reject，严禁牺牲结构位硬凑 RR
 - **TP1 / TP2 硬规则**：
   - 有下单时 `take_profit_price` 与 `take_profit_price_2` **均必填**；不下单时均为 null
   - 做多：stop < entry < take_profit_price < take_profit_price_2
@@ -1050,10 +1050,10 @@ class PromptAssembler:
 
     # ── Stage 1 ───────────────────────────────────────────────────────────────
 
-    def build_stage1(self, frame: KlineFrame, *, analysis_mode: str = "original") -> list[dict]:
+    def build_stage1(self, frame: KlineFrame, *, analysis_mode: str = "original", htf_frames: list[KlineFrame] | None = None) -> list[dict]:
         """Build the message list for Stage 1 (market diagnosis)."""
         system_content = self._build_stage1_system_prompt()
-        user_content = self._build_stage1_user_prompt(frame, analysis_mode=analysis_mode)
+        user_content = self._build_stage1_user_prompt(frame, analysis_mode=analysis_mode, htf_frames=htf_frames)
 
         return [
             {"role": "system", "content": system_content},
@@ -1142,7 +1142,7 @@ class PromptAssembler:
             shift_n=int(new_bar_count or 0),
         )
 
-        current_user_content = self._build_stage1_user_prompt(frame, analysis_mode=analysis_mode)
+        current_user_content = self._build_stage1_user_prompt(frame, analysis_mode=analysis_mode, htf_frames=htf_frames)
 
         prev_reasoning = ""
         if isinstance(prev_s1_response, dict):
@@ -1190,7 +1190,7 @@ class PromptAssembler:
         return f"{STAGE1_DETECTED_PATTERNS_GUIDE}\n\n---\n\n{STAGE1_PATTERN_BRIEFS_BLOCK}"
 
     @staticmethod
-    def _render_program_prefill_hint(frame: KlineFrame) -> str:
+    def _render_program_prefill_hint(frame: KlineFrame, *, htf_frames: list[KlineFrame] | None = None) -> str:
         """Render a compact block showing program pre-computed node verdicts.
 
         This is injected into the Stage 1 user prompt so the AI can see
@@ -1231,7 +1231,7 @@ class PromptAssembler:
 
             # §2.3
             direction, fill_23 = judge_direction(frame)
-            trend_ctx = build_trend_context(frame, direction)
+            trend_ctx = build_trend_context(frame, direction, htf_frames=htf_frames)
             n_bars_hint = len(frame.bars)
             hint_lines.append(render_three_window_summary(frame, trend_ctx))
             hint_lines.append("")
@@ -1239,7 +1239,7 @@ class PromptAssembler:
                 "**§2.2 长程背景 vs 近期方向（程序摘要，供 gate_trace 2.2 引用）**"
             )
             hint_lines.append(
-                f"  背景方向（K{n_bars_hint}-K41）≈ {trend_ctx['background_direction']}；"
+                f"  背景方向（{'+ '.join(x['timeframe'] for x in trend_ctx.get('htf_snapshots', [])) if trend_ctx.get('htf_snapshots') else f'K{n_bars_hint}-K41'}" f"）≈ {trend_ctx['background_direction']}；"
                 f"交易主方向（近期）≈ {trend_ctx['trading_direction']}；"
                 f"关系={trend_ctx['relationship']}"
                 + ("；**冲突时不否决近期、不自动减半仓位**" if trend_ctx.get("conflict") else "")
@@ -1274,10 +1274,10 @@ class PromptAssembler:
             logger.warning("_render_program_prefill_hint failed: %s", exc)
             return ""
 
-    def _build_stage1_user_prompt(self, frame: KlineFrame, *, analysis_mode: str = "original") -> str:
+    def _build_stage1_user_prompt(self, frame: KlineFrame, *, analysis_mode: str = "original", htf_frames: list[KlineFrame] | None = None) -> str:
         """Build the Stage 1 task turn; stage-specific rules stay out of system."""
         pattern_block = self._stage1_pattern_supplement()
-        prefill_hint = self._render_program_prefill_hint(frame)
+        prefill_hint = self._render_program_prefill_hint(frame, htf_frames=htf_frames)
         stage1_parts = [
             *(self._load(name) for name in STAGE1_TASK_PROMPT_TXT_FILES),
             *([pattern_block] if pattern_block else []),
@@ -1340,7 +1340,7 @@ class PromptAssembler:
     ) -> str:
         """Build a Stage 1 update turn using the last completed analysis."""
         pattern_block = self._stage1_pattern_supplement()
-        prefill_hint = self._render_program_prefill_hint(frame)
+        prefill_hint = self._render_program_prefill_hint(frame, htf_frames=htf_frames)
         stage1_parts = [
             *(self._load(name) for name in STAGE1_TASK_PROMPT_TXT_FILES),
             *([pattern_block] if pattern_block else []),
@@ -1425,7 +1425,7 @@ class PromptAssembler:
         Injects program prefill hint so the AI knows updated §2.3/§2.4 verdicts
         even when the full K-line table is not re-sent.
         """
-        prefill_hint = self._render_program_prefill_hint(frame)
+        prefill_hint = self._render_program_prefill_hint(frame, htf_frames=htf_frames)
         simple_features_block = self._render_simple_market_features_block(frame)
         if simple_features_block:
             simple_features_block = _MARKET_FEATURES_AUTHORITY_NOTE + simple_features_block
@@ -1940,7 +1940,7 @@ class PromptAssembler:
             "- 若无强信号棒：§9.0=否，**必须** 继续写 **§9.0P** 并尝试背景限价三价。",
             "- §9.0P=是：signal_bar.bar=null、quality=invalid；entry_bar pending；"
             "三价写入 decision，不要只在 watch_points 写触发条件。",
-            "- 定价：先定结构 TP1/TP2，再定结构 stop；RR>1.0 时程序自动向外扩 stop（保持 TP 不变）。",
+            "- 定价（纯突破单模式）：仅允许突破单（严禁限价单/市价单），止损 ≥ 2.2 ATR，+1.2R 平半仓推保本、目标 +2.4R，通过 §10.3 交易者方程即可。",
         ]
         if near_support is not None:
             lines.append(
