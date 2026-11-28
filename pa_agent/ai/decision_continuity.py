@@ -585,9 +585,16 @@ def continuity_violation_reason(
     if not is_order_plan(decision):
         return None
 
-    # Hard Stop-Order-Only policy (user mandate: no limit/market orders)
+    # Hard Signal-Bar Stop-Order-Only policy (user mandate: no limit/pending orders; signal bar required)
     if str(decision.get("order_type") or "").strip() != "突破单":
-        return f"系统已锁定纯突破单模式：禁止输出{decision.get('order_type')}，仅允许突破单或不下单"
+        return f"系统已锁定信号K突破单模式：禁止输出{decision.get('order_type')}或任何挂单，仅允许基于信号K的突破单或不下单"
+
+    sb = ctx.get("signal_bar") if isinstance(ctx.get("signal_bar"), dict) else None
+    if sb is not None:
+        sb_bar = sb.get("bar")
+        sb_qual = str(sb.get("quality") or "").strip().lower()
+        if not sb_bar or sb_qual in ("weak", "invalid", "none", ""):
+            return f"系统要求所有开单必须基于清晰强信号K：当前信号K({sb_bar!r}, quality={sb_qual!r})不合格，禁止下单"
 
     # Hard 5m low-volatility gate (<0.25% ATR/close)
     if str(ctx.get("volatility_regime") or "") == "low_vol_wait":
@@ -652,7 +659,10 @@ def apply_continuity_guard(
     if not isinstance(decision, dict):
         return stage2
 
-    reason = continuity_violation_reason(ctx, decision)
+    eff_ctx = dict(ctx)
+    if 'signal_bar' not in eff_ctx and isinstance(stage2.get('bar_analysis'), dict):
+        eff_ctx['signal_bar'] = stage2['bar_analysis'].get('signal_bar')
+    reason = continuity_violation_reason(eff_ctx, decision)
     if not reason:
         return stage2
 
