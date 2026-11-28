@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 DecisionStance = Literal["conservative", "balanced", "aggressive", "extreme_aggressive"]
 DataSourceKind = Literal[
-    "mt5", "tradingview", "ashare", "akshare", "eastmoney_futures", "tushare"
+    "tradingview"
 ]
 NormalizationMode = Literal["strict", "lenient"]
 
@@ -74,12 +74,12 @@ class GeneralSettings(BaseModel):
     analysis_bar_count: int = Field(default=100, ge=2, le=5000)
     refresh_interval_ms: int = 1000
     context_warning_threshold_pct: float = 99_999_999.0
-    last_data_source: DataSourceKind = "mt5"
+    last_data_source: DataSourceKind = "tradingview"
     #: A-share K-line adjust for East Money / Baostock (qfq=前复权)
     kline_adjust: Literal["qfq", "hfq", "none"] = "qfq"
     #: TradingView 交易所；空字符串 =（自动）依次探测预设列表
-    last_tradingview_exchange: str = ""
-    last_symbol: str = "XAUUSDm"
+    last_tradingview_exchange: str = "BINANCE"
+    last_symbol: str = "BTCUSDT"
     last_timeframe: str = "15m"
     decision_flow_auto_play: bool = True
     decision_flow_play_seconds: int = 50
@@ -111,10 +111,7 @@ class GeneralSettings(BaseModel):
     @field_validator("last_data_source", mode="before")
     @classmethod
     def _coerce_legacy_data_source(cls, v: object) -> object:
-        if v in ("yfinance", "eastmoney", "adata", "a_share"):
-            return "ashare"
-        if v == "tushare":
-            return "tushare"
+        return "tradingview"
         return v
 
     @field_validator("decision_flow_default_zoom_pct", mode="before")

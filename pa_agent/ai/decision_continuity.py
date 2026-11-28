@@ -590,18 +590,20 @@ def continuity_violation_reason(
     curr_sign = order_direction_sign(str(decision.get("order_direction") or ""))
 
     if direction == "neutral":
-        if always_in == "AIL" and curr_sign < 0:
-            return "direction=neutral 且 §2.4=AIL：禁止做空方案"
-        if always_in == "AIS" and curr_sign > 0:
-            return "direction=neutral 且 §2.4=AIS：禁止做多方案"
-        if always_in is None and curr_sign != 0:
-            # Block only when §2.4 was actually evaluated and said "否".
-            # A missing §2.4 (e.g. local-compatibility diagnosis with an empty
-            # gate_trace) is insufficient information, not a negative — let the
-            # model's plan through instead of silently discarding it.
-            if ctx.get("section_2_4_answer") != "否":
-                return None
-            return "direction=neutral 且 §2.4 非 Always In：禁止无强信号的方向性方案"
+        zone = str(ctx.get("zone") or "")
+        is_tr_blshs_fade = (
+            (zone == "upper_third" and curr_sign < 0)
+            or (zone == "lower_third" and curr_sign > 0)
+        )
+        if not is_tr_blshs_fade:
+            if always_in == "AIL" and curr_sign < 0:
+                return "direction=neutral 且非上沿阻力区，§2.4=AIL：禁止盲目做空方案"
+            if always_in == "AIS" and curr_sign > 0:
+                return "direction=neutral 且非下沿支撑区，§2.4=AIS：禁止盲目做多方案"
+            if always_in is None and curr_sign != 0:
+                if ctx.get("section_2_4_answer") != "否":
+                    return None
+                return "direction=neutral 且处于区间中部、§2.4 非 Always In：禁止无强信号的方向性方案"
 
     if not ctx.get("has_previous_plan"):
         return None
@@ -616,7 +618,12 @@ def continuity_violation_reason(
     cooldown = int(ctx.get("cooldown_bars") or DEFAULT_STRUCTURE_FLIP_COOLDOWN_BARS)
     invalidated = bool(ctx.get("invalidated"))
 
-    if not invalidated and prev_sign != 0 and curr_sign != 0 and prev_sign != curr_sign:
+    surprise = ctx.get("surprise_bar_spike")
+    surprise_exempt = (
+        (surprise == "bullish" and curr_sign > 0)
+        or (surprise == "bearish" and curr_sign < 0)
+    )
+    if not invalidated and not surprise_exempt and prev_sign != 0 and curr_sign != 0 and prev_sign != curr_sign:
         if same_struct and bars_since <= cooldown:
             return (
                 f"上一轮方案未失效，{bars_since} 根 K 线内同结构位反手"

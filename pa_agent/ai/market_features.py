@@ -187,7 +187,7 @@ def compute_simple_market_features(
     mm_as_tp_ok = breakout_quality == "surviving"
     # Only keep aggressive range-MM emphasis when surviving; still list candidates for context
     spike_aftermath_hint = _spike_aftermath_hint(window, atr_val)
-    scale_conflict = _scale_conflict(window)
+    scale_conflict = _scale_conflict(bars)
 
     return SimpleMarketFeatures(
         lookback_bars=min(lookback, n),

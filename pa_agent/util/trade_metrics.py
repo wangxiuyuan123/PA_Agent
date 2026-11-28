@@ -90,10 +90,11 @@ def format_estimated_win_rate_reasoning(decision: dict[str, Any]) -> str:
     return str(decision.get("estimated_win_rate_reasoning", "") or "").strip()
 
 
-# Lower cap: reward must be at least equal to risk (1:1) for any stance.
-MIN_RISK_REWARD_RATIO = 1.0
-# Upper cap on TP1 reward:risk — enforced by widening stop, not by shrinking TP1.
-MAX_TP1_RISK_REWARD_RATIO = 1.0
+# Brooks Trader's Equation floor: allow high-probability scalps down to 0.5:1
+# (still gated by passes_trader_equation: win_rate * reward > (1 - win_rate) * risk).
+MIN_RISK_REWARD_RATIO = 0.5
+# Do NOT cap TP1 RR at 1.0 or artificially widen structural stops on swing/MTR trades.
+MAX_TP1_RISK_REWARD_RATIO: float | None = None
 
 
 def min_risk_reward_ratio(decision_stance: str | None = None) -> float:
@@ -124,6 +125,8 @@ def widen_stop_for_tp1_rr_cap(
     rr = compute_risk_reward(entry, take_profit, stop_loss, direction)
     if rr is None:
         return None
+    if MAX_TP1_RISK_REWARD_RATIO is None:
+        return stop_loss
     ratio = float(rr["ratio"])
     if ratio <= MAX_TP1_RISK_REWARD_RATIO + 1e-9:
         return stop_loss

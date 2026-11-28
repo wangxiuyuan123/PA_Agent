@@ -420,15 +420,15 @@ class MainWindow(QMainWindow):
             normalize_data_source_kind,
         )
 
-        _last_ds = "mt5"
+        _last_ds = "tradingview"
         if _settings is not None:
             _last_ds = normalize_data_source_kind(
-                getattr(_settings.general, "last_data_source", "mt5")
+                getattr(_settings.general, "last_data_source", "tradingview")
             )
         # 如果上次保存的数据源不在 UI 可选列表中, 强制回退 MT5（默认数据源）
         _ui_kinds = {k for k, _ in DATA_SOURCE_CHOICES}
         if _last_ds not in _ui_kinds:
-            _last_ds = "mt5"
+            _last_ds = "tradingview"
         self._active_data_source_kind = _last_ds
 
         ctrl_layout.addWidget(QLabel("数据来源:"))
@@ -999,7 +999,7 @@ class MainWindow(QMainWindow):
             logger.debug("disconnect failed: %s", exc)
 
     def _current_data_source_kind(self) -> str:
-        return getattr(self, "_active_data_source_kind", "mt5")
+        return getattr(self, "_active_data_source_kind", "tradingview")
 
     def _tv_exchange_text(self) -> str:
         combo = getattr(self, "_tv_exchange_combo", None)
@@ -2921,7 +2921,7 @@ class MainWindow(QMainWindow):
             # 东方财富期货: 下拉框显示 "AO0 主力", 数据源内部存 normalize 后的 "AO0",
             # 需 normalize 后比较, 否则每次提交都误触发切换导致分析无法启动.
             if self._current_data_source_kind() == "eastmoney_futures":
-                from pa_agent.data.eastmoney_futures_source import normalize_futures_symbol
+                normalize_futures_symbol = lambda x: x  # TradingView-only
                 new_symbol = normalize_futures_symbol(new_symbol_raw)
             else:
                 new_symbol = new_symbol_raw
