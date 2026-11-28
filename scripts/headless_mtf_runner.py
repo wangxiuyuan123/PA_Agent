@@ -23,6 +23,7 @@ from pa_agent.indicators.atr import atr_full
 from pa_agent.indicators.ema import ema_full
 from pa_agent.ai.kline_features import compute_kline_geometry_features
 from pa_agent.ai.market_features import compute_simple_market_features
+from pa_agent.ai.signal_bar_prefilter import evaluate_5m_signal_bar_prefilter
 from pa_agent.ai.trend_context import (
     EMA_SLOPE_LOOKBACK,
     build_trend_context,
@@ -87,8 +88,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="PA_Agent Headless MTF Brooks Runner (TradingView-only)")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data" / "btcusdt_2026")
     parser.add_argument("--symbol", default="BTCUSDT")
-    parser.add_argument("--exec-tf", default="15m", choices=["5m", "15m", "1h"])
-    parser.add_argument("--htf", nargs="+", default=["4h", "1d"])
+    parser.add_argument("--exec-tf", default="5m", choices=["5m", "15m", "1h"])
+    parser.add_argument("--htf", nargs="+", default=["1h", "4h", "1d"])
     parser.add_argument("--bars", type=int, default=100)
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
@@ -111,6 +112,7 @@ def main() -> None:
     )
     rec_dir = _score_to_direction(score)
     trend_ctx = build_trend_context(exec_frame, rec_dir, htf_frames=htf_frames)
+    prefilter = evaluate_5m_signal_bar_prefilter(exec_frame, htf_frames=htf_frames)
     mf = compute_simple_market_features(exec_frame)
     kf = compute_kline_geometry_features(exec_frame)
 
@@ -148,6 +150,16 @@ def main() -> None:
             "close_position": kf[0].close_position,
             "range_atr_ratio": kf[0].range_atr_ratio,
         },
+        "prefilter": {
+            "should_call_llm": prefilter.should_call_llm,
+            "skip_reason": prefilter.skip_reason,
+            "candidate_setup": prefilter.candidate_setup,
+            "candidate_direction": prefilter.candidate_direction,
+            "stop_trigger_price": prefilter.stop_trigger_price,
+            "min_stop_price": prefilter.min_stop_price,
+            "partial_be_price": prefilter.partial_be_price,
+            "target_price": prefilter.target_price,
+        },
         "mtf_prompt_block": render_three_window_summary(exec_frame, trend_ctx),
     }
 
@@ -156,7 +168,8 @@ def main() -> None:
         args.json_out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(report["mtf_prompt_block"])
-    print(f"\n[Headless MTF OK] {args.symbol} {args.exec_tf} @ {k1_utc} | close={k1.close:.2f} | "
+    print(f"\n[Pre-Filter] call_llm={prefilter.should_call_llm} | setup={prefilter.candidate_setup} | reason={prefilter.skip_reason}")
+    print(f"[Headless MTF OK] {args.symbol} {args.exec_tf} @ {k1_utc} | close={k1.close:.2f} | "
           f"bg={trend_ctx['background_direction']} ({trend_ctx['background_source']}) | "
           f"zone={mf.zone} | scale_conflict={mf.scale_conflict}")
 
