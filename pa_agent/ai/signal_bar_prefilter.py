@@ -1,211 +1,365 @@
-"""Millisecond deterministic 5m Signal-Bar Pre-Filter (Code Pre-Screen -> LLM Final Review).
-
-Filters out ~98%+ of low-volatility / non-signal-bar / blacklisted 5m bars in <2ms so the
-expensive reasoning LLM is ONLY invoked on high-probability Al Brooks Signal-Bar Stop-Order
-candidates validated across 2024-2026 BTCUSDT 5m replay (305,852 bars):
-  - Whitelisted setups: ii_inside_bar, breakout_pullback, h2l2_mtf, failed_bo_fade
-  - Blacklisted on 5m: H1/L1 first pullback, Wedge 3-push, Double Top/Bottom MTR
-  - Strict Signal-Bar Stop-Order-Only (no limit orders, no market orders).
-"""
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass
-from typing import Any, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from pa_agent.ai.trend_context import (
-    VOL_5M_HIGH_TREND,
-    VOL_5M_MIN_ACTIVE,
-    build_trend_context,
-    _direction_vote_on_slice,
-    _score_to_direction,
-    EMA_SLOPE_LOOKBACK,
+from pa_agent.ai.brooks_cycle_engine import (
+    BrooksMTFContext,
+    ENGINE_VERSION,
+    EXEC_MODE_H2L2_PURE,
+    OHLCVBar,
+    PLAYBOOK_WAIT,
+    TF_DURATION_MS,
+    TimeframeCycleSnapshot,
+    compute_atr_series,
+    compute_ema_series,
+    normalize_bars_chronological,
+    synthesize_mtf_context,
 )
 
-MIN_STOP_ATR: float = 2.2
-BE_PARTIAL_R: float = 1.2
-TARGET_R: float = 2.4
+# V9.0-FROZEN 锁定生产参数（严格匹配 Dev 2025 PF=1.15/1.10 & OOS 2026 PF=1.16/1.11）
+DEFAULT_MIN_5M_ATR_PCT = 0.0020  # 0.20% 最低活跃波动底座
+DEFAULT_MIN_STOP_PCT = 0.0052  # 0.52% 最小真实结构止损
+DEFAULT_MAX_STOP_PCT = 0.0115  # 1.15% 最大结构止损
+DEFAULT_COOLDOWN_BARS = 12  # 同向 12 根 5m（60 分钟）冷却
+H2L2_STOP_LOOKBACK_BARS = 10  # 局部波段结构止损回看棒数
+H2L2_STOP_ATR_BUFFER = 0.20  # 结构极点外缓冲 ATR 倍数
 
 
-@dataclass(frozen=True)
-class PrefilterResult:
-    """Output of the deterministic 5m Signal-Bar pre-filter."""
-
-    should_call_llm: bool
-    skip_reason: str | None
-    volatility_regime: str
-    atr_pct: float | None
-    candidate_setup: str | None = None
-    candidate_direction: str | None = None   # "做多" | "做空"
-    signal_bar_seq: int | None = None        # always 1 (K1 newest closed bar)
-    stop_trigger_price: float | None = None  # signal_bar high + tick / low - tick
-    min_stop_price: float | None = None      # structural stop >= 2.2 ATR
-    partial_be_price: float | None = None    # +1.2R partial 50% & move stop to BE
-    target_price: float | None = None        # +2.4R structural target
-    htf_summary: str = ""
-
-
-def _infer_tick(frame: Any) -> float:
-    try:
-        from pa_agent.util.price_tick import infer_price_tick_from_frame
-        t = infer_price_tick_from_frame(frame)
-        if t and t > 0:
-            return float(t)
-    except Exception:
-        pass
-    return 0.1
+@dataclass
+class PrefilterCandidate:
+    passed: bool
+    setup_type: str  # h2l2_mtf | none
+    direction: str  # long | short | none
+    entry_stop_price: float = 0.0  # 纯信号 K 突破单触发价
+    initial_stop_price: float = 0.0  # 局部波段结构止损价
+    playbook: str = PLAYBOOK_WAIT
+    reason: str = ""
+    veto_reasons: List[str] = field(default_factory=list)
+    mtf_context: Optional[BrooksMTFContext] = None
+    stop_distance_pct: float = 0.0
+    estimated_fee_r_8bps: float = 0.0
+    execution_mode: str = EXEC_MODE_H2L2_PURE
+    engine_version: str = ENGINE_VERSION
 
 
-def evaluate_5m_signal_bar_prefilter(
-    frame_5m: Any,
-    *,
-    htf_frames: Sequence[Any] | None = None,
-    min_atr_pct: float = VOL_5M_MIN_ACTIVE,
-) -> PrefilterResult:
-    """Run millisecond 5m Signal-Bar Stop-Order pre-filter before waking the LLM."""
-    bars = tuple(getattr(frame_5m, "bars", ()) or ())
-    indicators = getattr(frame_5m, "indicators", None)
-    ema20 = tuple(getattr(indicators, "ema20", ()) or ())
-    atr14 = tuple(getattr(indicators, "atr14", ()) or ())
+def _is_crisp_bull_signal_bar(bar: OHLCVBar, atr: float) -> bool:
+    if bar.range < 0.50 * atr or bar.range > 2.25 * atr:
+        return False
+    return bar.is_bull and bar.body_ratio >= 0.42 and bar.close_pos >= 0.65
 
-    if len(bars) < 45 or not ema20 or not atr14:
-        return PrefilterResult(False, "K线或指标数据不足（需≥45根）", "unknown", None)
 
-    atr = float(atr14[0])
-    ema = float(ema20[0])
-    b0 = bars[0]  # K1 (newest closed)
-    if math.isnan(atr) or math.isnan(ema) or atr <= 0 or b0.close <= 0:
-        return PrefilterResult(False, "ATR/EMA 指标无效", "unknown", None)
+def _is_crisp_bear_signal_bar(bar: OHLCVBar, atr: float) -> bool:
+    if bar.range < 0.50 * atr or bar.range > 2.25 * atr:
+        return False
+    return bar.is_bear and bar.body_ratio >= 0.42 and bar.close_pos <= 0.35
 
-    sc, _ = _direction_vote_on_slice(
-        bars[:40], ema20[:40], atr, window=40, slope_lookback=EMA_SLOPE_LOOKBACK
-    )
-    rec_dir = _score_to_direction(sc)
-    tctx = build_trend_context(frame_5m, rec_dir, htf_frames=htf_frames)
-    atr_pct = atr / float(b0.close)
-    vol_regime = str(tctx.get("volatility_regime") or "unknown")
-    htf_snaps = tctx.get("htf_snapshots") or []
-    htf_map = {str(s["timeframe"]).lower(): str(s["direction"]) for s in htf_snaps}
-    dir_1h = htf_map.get("1h", str(tctx.get("background_direction") or "neutral"))
-    dir_4h = htf_map.get("4h", str(tctx.get("background_direction") or "neutral"))
-    htf_summary = f"1h={dir_1h}, 4h={dir_4h}, bg={tctx.get('background_direction')}"
 
-    # Gate 1: Volatility floor
-    if atr_pct < min_atr_pct:
-        return PrefilterResult(
+def _max_consecutive_wrong_side_ema(
+    bars: Sequence[OHLCVBar],
+    ema20: Sequence[float],
+    side: str,
+) -> int:
+    max_run = 0
+    cur_run = 0
+    for b, e in zip(bars, ema20):
+        wrong = (b.close < e) if side == "long" else (b.close > e)
+        if wrong:
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 0
+    return max_run
+
+
+def _detect_true_h2_l2_signal(
+    bars: Sequence[OHLCVBar],
+    ema20: Sequence[float],
+    atr14: Sequence[float],
+    side: str,
+) -> bool:
+    """
+    V9.0-FROZEN 核心形态 `h2l2_mtf`（严格两腿回调 + HL/LH 波段保护 + 5m EMA20 夺回）：
+    1) 近 18 棒先创顺势波段极点，极点后完成 >= 2 段清晰回调微推（low<prev_low 且 close<prev_close）；
+    2) 保持 HL / LH 波段结构（不得跌破/突破前序波段起点）；
+    3) 回调段连续收盘位于 5m EMA20 逆侧不得 >= 3 棒（防接 5m 反转飞刀）；
+    4) 回调触及 5m EMA20 ±0.75 ATR 支撑/阻力带；
+    5) K1 为饱满顺势信号棒，收盘重新夺回 5m EMA20 顺侧并越过 K2 中轴。
+    """
+    if len(bars) < 26:
+        return False
+    k1, k2 = bars[-1], bars[-2]
+    a1 = max(atr14[-1], 1e-12)
+    e1 = ema20[-1]
+    win = bars[-18:]
+    prior_base = bars[-26:-12]
+
+    if side == "long":
+        if not _is_crisp_bull_signal_bar(k1, a1):
+            return False
+        if k1.close <= e1 or k1.close <= (k2.high + k2.low) * 0.5:
+            return False
+        if (k1.close - e1) > 1.45 * a1 or (e1 - k1.low) > 1.35 * a1:
+            return False
+
+        hi_idx = max(range(len(win) - 3), key=lambda i: win[i].high)
+        pb_slice = win[hi_idx:]
+        if len(pb_slice) < 5:
+            return False
+
+        pb_low = min(b.low for b in pb_slice)
+        prior_low = min(b.low for b in prior_base)
+        if pb_low <= prior_low:
+            return False
+
+        pb_ema = ema20[-len(pb_slice):]
+        if _max_consecutive_wrong_side_ema(pb_slice[:-1], pb_ema[:-1], "long") >= 3:
+            return False
+
+        touched_ema = any(b.low <= e + 0.75 * a1 for b, e in zip(pb_slice, pb_ema))
+        if not touched_ema:
+            return False
+
+        down_legs = 0
+        in_down = False
+        for i in range(1, len(pb_slice) - 1):
+            is_down_bar = (
+                pb_slice[i].low < pb_slice[i - 1].low
+                and pb_slice[i].close < pb_slice[i - 1].close
+            )
+            is_up_pause = pb_slice[i].high > pb_slice[i - 1].high and pb_slice[i].is_bull
+            if is_down_bar and not in_down:
+                down_legs += 1
+                in_down = True
+            elif is_up_pause:
+                in_down = False
+        return down_legs >= 2
+
+    else:
+        if not _is_crisp_bear_signal_bar(k1, a1):
+            return False
+        if k1.close >= e1 or k1.close >= (k2.high + k2.low) * 0.5:
+            return False
+        if (e1 - k1.close) > 1.45 * a1 or (k1.high - e1) > 1.35 * a1:
+            return False
+
+        lo_idx = min(range(len(win) - 3), key=lambda i: win[i].low)
+        pb_slice = win[lo_idx:]
+        if len(pb_slice) < 5:
+            return False
+
+        pb_high = max(b.high for b in pb_slice)
+        prior_high = max(b.high for b in prior_base)
+        if pb_high >= prior_high:
+            return False
+
+        pb_ema = ema20[-len(pb_slice):]
+        if _max_consecutive_wrong_side_ema(pb_slice[:-1], pb_ema[:-1], "short") >= 3:
+            return False
+
+        touched_ema = any(b.high >= e - 0.75 * a1 for b, e in zip(pb_slice, pb_ema))
+        if not touched_ema:
+            return False
+
+        up_legs = 0
+        in_up = False
+        for i in range(1, len(pb_slice) - 1):
+            is_up_bar = (
+                pb_slice[i].high > pb_slice[i - 1].high
+                and pb_slice[i].close > pb_slice[i - 1].close
+            )
+            is_dn_pause = pb_slice[i].low < pb_slice[i - 1].low and pb_slice[i].is_bear
+            if is_up_bar and not in_up:
+                up_legs += 1
+                in_up = True
+            elif is_dn_pause:
+                in_up = False
+        return up_legs >= 2
+
+
+def _compute_structural_stop_and_validate(
+    bars: Sequence[OHLCVBar],
+    atr: float,
+    side: str,
+    entry_stop: float,
+    tick_size: float,
+    min_stop_pct: float,
+    max_stop_pct: float,
+) -> Tuple[bool, float, float, str]:
+    win = bars[-min(H2L2_STOP_LOOKBACK_BARS, len(bars)):]
+
+    if side == "long":
+        struct_extreme = min(b.low for b in win)
+        init_stop = struct_extreme - max(H2L2_STOP_ATR_BUFFER * atr, tick_size)
+        stop_dist = entry_stop - init_stop
+    else:
+        struct_extreme = max(b.high for b in win)
+        init_stop = struct_extreme + max(H2L2_STOP_ATR_BUFFER * atr, tick_size)
+        stop_dist = init_stop - entry_stop
+
+    if stop_dist <= 0 or entry_stop <= 0:
+        return False, 0.0, 0.0, "非法止损方向"
+
+    stop_pct = stop_dist / entry_stop
+    if stop_pct < min_stop_pct:
+        return (
             False,
-            f"5m 低波动死鱼区（ATR占比 {atr_pct*100:.3f}% < {min_atr_pct*100:.2f}%），短路跳过 LLM",
-            vol_regime,
-            round(atr_pct, 6),
-            htf_summary=htf_summary,
+            init_stop,
+            stop_pct,
+            f"结构止损过窄({stop_pct:.3%} < {min_stop_pct:.2%})，费率磨损超红线，放弃该单",
+        )
+    if stop_pct > max_stop_pct:
+        return (
+            False,
+            init_stop,
+            stop_pct,
+            f"结构止损过宽({stop_pct:.3%} > {max_stop_pct:.2%})，2R目标难达防截断，放弃该单",
         )
 
-    rng = float(b0.high) - float(b0.low)
-    if rng <= 0:
-        return PrefilterResult(False, "K1 无振幅", vol_regime, round(atr_pct, 6), htf_summary=htf_summary)
+    return True, init_stop, stop_pct, ""
 
-    body_r = abs(float(b0.close) - float(b0.open)) / rng
-    cpos = (float(b0.close) - float(b0.low)) / rng
-    bside = 1 if b0.close > b0.open else (-1 if b0.close < b0.open else 0)
-    rng_atr = rng / atr
-    tick = _infer_tick(frame_5m)
 
-    strong_bull = bside == 1 and body_r >= 0.50 and cpos >= 0.72 and 0.5 <= rng_atr <= 2.4
-    strong_bear = bside == -1 and body_r >= 0.50 and cpos <= 0.28 and 0.5 <= rng_atr <= 2.4
+def run_signal_bar_prefilter(
+    bars_5m_raw: Sequence[Any],
+    htf_frames: Dict[str, Sequence[Any]],
+    exec_close_ms: Optional[int] = None,
+    tick_size: float = 0.1,
+    prev_snapshots: Optional[Dict[str, TimeframeCycleSnapshot]] = None,
+    min_5m_atr_pct: float = DEFAULT_MIN_5M_ATR_PCT,
+    min_stop_pct: float = DEFAULT_MIN_STOP_PCT,
+    max_stop_pct: float = DEFAULT_MAX_STOP_PCT,
+    cooldown_bars: int = DEFAULT_COOLDOWN_BARS,
+    execution_mode: str = EXEC_MODE_H2L2_PURE,
+) -> PrefilterCandidate:
+    """
+    V9.0-FROZEN 生产主预筛引擎（唯一放行高纯度 `h2l2_mtf` 纯信号 K 突破单）。
+    """
+    frames: Dict[str, Sequence[Any]] = {"5m": bars_5m_raw}
+    frames.update(htf_frames)
 
-    # Check ii double inside bar (K1 inside K2 inside K3)
-    b1, b2 = bars[1], bars[2]
-    is_ii = (
-        float(b0.high) <= float(b1.high) and float(b0.low) >= float(b1.low)
-        and float(b1.high) <= float(b2.high) and float(b1.low) >= float(b2.low)
+    mtf = synthesize_mtf_context(
+        frames_by_tf=frames,
+        exec_timeframe="5m",
+        exec_close_ms=exec_close_ms,
+        prev_snapshots=prev_snapshots,
+        execution_mode=execution_mode,
     )
 
-    cand_setup: str | None = None
-    cand_side = 0
-    trig = 0.0
-    sl = 0.0
-
-    # Whitelisted Setup 1: ii Double Inside Bar (aligned with 1h+4h)
-    if is_ii:
-        if dir_1h == "bullish" and dir_4h == "bullish" and float(b0.close) > ema:
-            trig = float(b0.high) + tick
-            risk = max(trig - (float(b2.low) - 0.3 * atr), MIN_STOP_ATR * atr)
-            cand_setup, cand_side, sl = "ii_inside_bar", 1, trig - risk
-        elif dir_1h == "bearish" and dir_4h == "bearish" and float(b0.close) < ema:
-            trig = float(b0.low) - tick
-            risk = max((float(b2.high) + 0.3 * atr) - trig, MIN_STOP_ATR * atr)
-            cand_setup, cand_side, sl = "ii_inside_bar", -1, trig + risk
-
-    # Tier 2: Active Range [0.25%, 0.32%) -> Failed-Breakout Reversal Signal Bar
-    if cand_side == 0 and atr_pct < VOL_5M_HIGH_TREND:
-        prior = bars[2:42]
-        r_hi = max(float(x.high) for x in prior)
-        r_lo = min(float(x.low) for x in prior)
-        if (r_hi - r_lo) >= 4.5 * atr:
-            hi_2 = max(float(b0.high), float(b1.high))
-            lo_2 = min(float(b0.low), float(b1.low))
-            if hi_2 > r_hi + 0.2 * atr and (hi_2 - ema) >= 2.2 * atr and strong_bear and float(b0.close) <= r_hi + 0.1 * atr and dir_4h != "bullish":
-                trig = float(b0.low) - tick
-                risk = max((hi_2 + 0.3 * atr) - trig, MIN_STOP_ATR * atr)
-                cand_setup, cand_side, sl = "failed_bo_fade", -1, trig + risk
-            elif lo_2 < r_lo - 0.2 * atr and (ema - lo_2) >= 2.2 * atr and strong_bull and float(b0.close) >= r_lo - 0.1 * atr and dir_4h != "bearish":
-                trig = float(b0.high) + tick
-                risk = max(trig - (lo_2 - 0.3 * atr), MIN_STOP_ATR * atr)
-                cand_setup, cand_side, sl = "failed_bo_fade", 1, trig - risk
-
-    # Tier 3: High Volatility Trend (>= 0.32%) -> H2/L2 MTF & Breakout Pullback
-    if cand_side == 0 and atr_pct >= VOL_5M_HIGH_TREND:
-        ema_slope = (ema - float(ema20[12])) / atr if len(ema20) > 12 and not math.isnan(float(ema20[12])) else 0.0
-        prev_win = bars[1:9]
-        bear_c = sum(1 for x in prev_win if float(x.close) < float(x.open))
-        bull_c = sum(1 for x in prev_win if float(x.close) > float(x.open))
-
-        if dir_1h == "bullish" and dir_4h == "bullish" and ema_slope > 0.25 and bear_c >= 3 and min(float(x.low) for x in bars[:4]) <= ema + 0.2 * atr and strong_bull:
-            trig = float(b0.high) + tick
-            risk = max(trig - (min(float(x.low) for x in bars[:7]) - 0.3 * atr), MIN_STOP_ATR * atr)
-            cand_setup, cand_side, sl = "h2l2_mtf", 1, trig - risk
-        elif dir_1h == "bearish" and dir_4h == "bearish" and ema_slope < -0.25 and bull_c >= 3 and max(float(x.high) for x in bars[:4]) >= ema - 0.2 * atr and strong_bear:
-            trig = float(b0.low) - tick
-            risk = max((max(float(x.high) for x in bars[:7]) + 0.3 * atr) - trig, MIN_STOP_ATR * atr)
-            cand_setup, cand_side, sl = "h2l2_mtf", -1, trig + risk
-
-        if cand_side == 0:
-            prior20 = bars[4:24]
-            r_hi = max(float(x.high) for x in prior20)
-            r_lo = min(float(x.low) for x in prior20)
-            rec4 = bars[1:5]
-            if dir_1h == "bullish" and dir_4h != "bearish" and any(float(x.close) > r_hi for x in rec4) and float(b0.low) <= r_hi + 0.4 * atr and strong_bull:
-                trig = float(b0.high) + tick
-                risk = max(trig - (min(float(b0.low), float(b1.low)) - 0.3 * atr), MIN_STOP_ATR * atr)
-                cand_setup, cand_side, sl = "breakout_pullback", 1, trig - risk
-            elif dir_1h == "bearish" and dir_4h != "bullish" and any(float(x.close) < r_lo for x in rec4) and float(b0.high) >= r_lo - 0.4 * atr and strong_bear:
-                trig = float(b0.low) - tick
-                risk = max((max(float(b0.high), float(b1.high)) + 0.3 * atr) - trig, MIN_STOP_ATR * atr)
-                cand_setup, cand_side, sl = "breakout_pullback", -1, trig + risk
-
-    if cand_side == 0:
-        return PrefilterResult(
-            False,
-            f"未触发白名单强信号K（当前波动档位={vol_regime}，K1 body={body_r:.2f}, cpos={cpos:.2f}），短路跳过 LLM",
-            vol_regime,
-            round(atr_pct, 6),
-            htf_summary=htf_summary,
+    if mtf.playbook == PLAYBOOK_WAIT or (
+        not mtf.allowed_setups["long"] and not mtf.allowed_setups["short"]
+    ):
+        return PrefilterCandidate(
+            passed=False,
+            setup_type="none",
+            direction="none",
+            playbook=PLAYBOOK_WAIT,
+            reason=f"Brooks {ENGINE_VERSION} ({mtf.execution_mode}) 周期/闸门判定观望，短路跳过",
+            veto_reasons=list(mtf.veto_reasons),
+            mtf_context=mtf,
+            execution_mode=mtf.execution_mode,
+            engine_version=ENGINE_VERSION,
         )
 
-    risk_d = abs(trig - sl)
-    be_px = trig + cand_side * BE_PARTIAL_R * risk_d
-    tp_px = trig + cand_side * TARGET_R * risk_d
-    return PrefilterResult(
-        should_call_llm=True,
-        skip_reason=None,
-        volatility_regime=vol_regime,
-        atr_pct=round(atr_pct, 6),
-        candidate_setup=cand_setup,
-        candidate_direction="做多" if cand_side == 1 else "做空",
-        signal_bar_seq=1,
-        stop_trigger_price=round(trig, 2),
-        min_stop_price=round(sl, 2),
-        partial_be_price=round(be_px, 2),
-        target_price=round(tp_px, 2),
-        htf_summary=htf_summary,
+    s5 = mtf.snapshots["5m"]
+    if s5.atr_pct < min_5m_atr_pct:
+        veto = f"5m波动率低于费用可行性底座(ATR%={s5.atr_pct:.3%} < {min_5m_atr_pct:.2%})"
+        mtf.veto_reasons.append(veto)
+        return PrefilterCandidate(
+            passed=False,
+            setup_type="none",
+            direction="none",
+            playbook=PLAYBOOK_WAIT,
+            reason=veto,
+            veto_reasons=list(mtf.veto_reasons),
+            mtf_context=mtf,
+            execution_mode=mtf.execution_mode,
+            engine_version=ENGINE_VERSION,
+        )
+
+    bars = normalize_bars_chronological(bars_5m_raw)
+    closes = [b.close for b in bars]
+    ema20 = compute_ema_series(closes, 20)
+    atr14 = compute_atr_series(bars, 14)
+    k1 = bars[-1]
+    a1 = max(atr14[-1], 1e-12)
+    cur_close_ms = mtf.exec_close_ms
+    cooldown_ms = cooldown_bars * TF_DURATION_MS["5m"]
+
+    corridor_rejects: List[str] = []
+
+    for side in ("long", "short"):
+        if "h2l2_mtf" not in mtf.allowed_setups[side]:
+            continue
+
+        last_ts = s5.last_signal_ts_by_side.get(side, 0)
+        if cooldown_bars > 0 and last_ts > 0 and (cur_close_ms - last_ts) < cooldown_ms:
+            continue
+
+        if not _detect_true_h2_l2_signal(bars, ema20, atr14, side):
+            continue
+
+        entry_stop = (k1.high + tick_size) if side == "long" else (k1.low - tick_size)
+        ok_stop, init_stop, stop_pct, stop_err = _compute_structural_stop_and_validate(
+            bars=bars,
+            atr=a1,
+            side=side,
+            entry_stop=entry_stop,
+            tick_size=tick_size,
+            min_stop_pct=min_stop_pct,
+            max_stop_pct=max_stop_pct,
+        )
+        if not ok_stop:
+            corridor_rejects.append(stop_err)
+            continue
+
+        s5.last_signal_ts_by_side[side] = cur_close_ms
+        fee_r_8bps = round(0.0008 / max(stop_pct, 1e-12), 4)
+        phase_str = mtf.pro_background.actionable_phase if mtf.pro_background else mtf.playbook
+
+        return PrefilterCandidate(
+            passed=True,
+            setup_type="h2l2_mtf",
+            direction=side,
+            entry_stop_price=round(entry_stop, 6),
+            initial_stop_price=round(init_stop, 6),
+            playbook=mtf.playbook,
+            reason=(
+                f"[{ENGINE_VERSION}] 命中h2l2_mtf({side}) | V1相位={phase_str} | "
+                f"结构止损={stop_pct:.2%}(0.08%费率≈{fee_r_8bps:.2f}R)"
+            ),
+            veto_reasons=list(mtf.veto_reasons),
+            mtf_context=mtf,
+            stop_distance_pct=round(stop_pct, 6),
+            estimated_fee_r_8bps=fee_r_8bps,
+            execution_mode=mtf.execution_mode,
+            engine_version=ENGINE_VERSION,
+        )
+
+    all_vetos = list(mtf.veto_reasons) + corridor_rejects
+    return PrefilterCandidate(
+        passed=False,
+        setup_type="none",
+        direction="none",
+        playbook=mtf.playbook,
+        reason=(
+            corridor_rejects[0]
+            if corridor_rejects
+            else f"{ENGINE_VERSION} 双轴背景允许，但当前 5m K1 未形成合格 h2l2_mtf 突破单信号棒"
+        ),
+        veto_reasons=all_vetos,
+        mtf_context=mtf,
+        execution_mode=mtf.execution_mode,
+        engine_version=ENGINE_VERSION,
     )
+
+
+# 向后兼容全别名（统一收敛至 V9.0-FROZEN 生产主入口）
+run_signal_bar_prefilter_v3 = run_signal_bar_prefilter
+run_signal_bar_prefilter_v4 = run_signal_bar_prefilter
+run_signal_bar_prefilter_v5 = run_signal_bar_prefilter
+run_signal_bar_prefilter_v6 = run_signal_bar_prefilter
+run_signal_bar_prefilter_v7 = run_signal_bar_prefilter
+run_signal_bar_prefilter_v8 = run_signal_bar_prefilter
+run_signal_bar_prefilter_v9 = run_signal_bar_prefilter
+run_signal_bar_prefilter_v9_h2l2_pure = run_signal_bar_prefilter
