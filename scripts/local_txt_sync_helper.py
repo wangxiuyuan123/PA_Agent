@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""PA_Agent Local Inbox Sync & Test Helper (Windows & macOS, Zero Dependencies).
+"""PA_Agent Local Inbox Sync, Auto-Snapshot & Test Helper (macOS & Windows, Zero Dependencies).
 
 Safe, human-in-the-loop local workflow tool (does NOT interact with or automate any web UI):
-  1. Watches ~/Desktop/pa_inbox/ for new .txt code bundles you save from web chat.
-  2. Parses `-------------------- FILE: <rel_path> --------------------` blocks.
-  3. Shows the exact files to modify and waits for your explicit [y/N] confirmation.
-  4. Backs up overwritten files, applies edits strictly inside the PA_Agent repo,
-     runs syntax + headless MTF checks (and optional backtest), and writes a clean
-     `test_report_<timestamp>.txt` into ~/Desktop/pa_outbox/ ready to drag back.
+  1. Auto-Snapshot (PyCharm -> Web): Watches your local repo for any code saves and
+     automatically updates ~/Desktop/pa_outbox/<repo_name>_latest_code.txt (skipping
+     large data/CSVs, .git, caches, and binaries) so you can drag it into Web Gemini
+     or any .txt-only model at any time.
+  2. Inbox Sync (Web -> PyCharm): Watches ~/Desktop/pa_inbox/ for new .txt code bundles,
+     parses `---- FILE: <rel_path> ----` blocks, asks for explicit [y/N] confirmation,
+     backs up old files, applies edits strictly inside the repo, runs syntax + headless
+     MTF checks (and optional backtest), writes `test_report_<timestamp>.txt` to
+     ~/Desktop/pa_outbox/, and refreshes the latest code snapshot.
 
 Usage:
   python3 scripts/local_txt_sync_helper.py
   python3 scripts/local_txt_sync_helper.py --run-backtest
+  python3 scripts/local_txt_sync_helper.py --snapshot-once
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import os
 import py_compile
 import re
 import shutil
@@ -36,6 +41,41 @@ BLOCK_RE = re.compile(
     r"-{10,}\s*FILE:\s*([^\n]+?)\s*-{10,}\r?\n(.*?)\r?\n-{10,}\s*END FILE:\s*\1\s*-{10,}",
     re.S,
 )
+
+IGNORED_DIRS = {
+    ".git",
+    ".idea",
+    ".vscode",
+    ".venv",
+    "venv",
+    "env",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".local_sync_backups",
+    "node_modules",
+    "dist",
+    "build",
+    "data",
+    "logs",
+    "cache",
+    "tmp",
+}
+
+ALLOWED_EXTS = {
+    ".py",
+    ".txt",
+    ".md",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".sh",
+    ".command",
+}
 
 
 def parse_file_blocks(text: str) -> list[tuple[str, str]]:
@@ -58,6 +98,80 @@ def resolve_safe_target(repo_root: Path, rel_path: str) -> Path:
     return target
 
 
+def collect_repo_snapshot_files(repo_root: Path, max_file_bytes: int) -> list[tuple[str, Path, int, int]]:
+    """Return sorted list of (rel_posix_path, abs_path, mtime_ns, size) for tracked text/code files."""
+    items: list[tuple[str, Path, int, int]] = []
+    root_resolved = repo_root.resolve()
+    for dirpath, dirnames, filenames in os.walk(root_resolved):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in IGNORED_DIRS and not d.startswith(".git")
+        )
+        for fname in sorted(filenames):
+            if fname.startswith(".") or fname.endswith((".pyc", ".pyo", ".zip", ".csv", ".parquet")):
+                continue
+            p = Path(dirpath) / fname
+            if p.suffix.lower() not in ALLOWED_EXTS:
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_size > max_file_bytes:
+                continue
+            rel = p.relative_to(root_resolved).as_posix()
+            items.append((rel, p, st.st_mtime_ns, st.st_size))
+    items.sort(key=lambda x: x[0])
+    return items
+
+
+def build_code_snapshot(
+    repo_root: Path,
+    outbox: Path,
+    max_file_bytes: int,
+    files: list[tuple[str, Path, int, int]] | None = None,
+) -> tuple[Path, int, int]:
+    """Write an atomic single-.txt code snapshot into outbox and return (path, file_count, total_bytes)."""
+    if files is None:
+        files = collect_repo_snapshot_files(repo_root, max_file_bytes)
+
+    outbox.mkdir(parents=True, exist_ok=True)
+    snap_name = f"{repo_root.name}_latest_code.txt"
+    snap_path = outbox / snap_name
+    tmp_path = outbox / f".{snap_name}.tmp"
+
+    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines: list[str] = [
+        f"# {repo_root.name} 最新代码快照",
+        f"# 生成时间: {now_str}",
+        f"# 仓库路径: {repo_root.resolve()}",
+        f"# 收录文件数: {len(files)} (已自动跳过 .git / data / 缓存 / 大于 {max_file_bytes // 1024}KB 的文件)",
+        "#",
+        "# 文件目录索引:",
+    ]
+    for rel, _, _, sz in files:
+        lines.append(f"#   - {rel} ({sz} bytes)")
+    lines.append("")
+
+    for rel, abs_path, _, _ in files:
+        try:
+            content = abs_path.read_text(encoding="utf-8", errors="replace").rstrip("\r\n")
+        except OSError as exc:
+            content = f"[读取失败: {exc}]"
+        lines.append(f"-------------------- FILE: {rel} --------------------")
+        lines.append(content)
+        lines.append(f"-------------------- END FILE: {rel} --------------------")
+        lines.append("")
+
+    payload = "\n".join(lines)
+    tmp_path.write_text(payload, encoding="utf-8")
+    os.replace(tmp_path, snap_path)
+    return snap_path, len(files), snap_path.stat().st_size
+
+
+def snapshot_fingerprint(files: list[tuple[str, Path, int, int]]) -> tuple[tuple[str, int, int], ...]:
+    return tuple((rel, mtime_ns, size) for rel, _, mtime_ns, size in files)
+
+
 def run_cmd(cmd: list[str], cwd: Path, timeout_s: int = 180) -> tuple[int, str]:
     try:
         proc = subprocess.run(
@@ -75,14 +189,15 @@ def run_cmd(cmd: list[str], cwd: Path, timeout_s: int = 180) -> tuple[int, str]:
         return 1, f"Command failed: {exc}"
 
 
-def process_txt_file(txt_path: Path, repo_root: Path, outbox: Path, run_backtest: bool) -> None:
+def process_txt_file(txt_path: Path, repo_root: Path, outbox: Path, run_backtest: bool) -> bool:
+    """Process one .txt bundle from inbox. Returns True if files were written."""
     print(f"\n{'='*72}")
     print(f"[发现新方案文件] {txt_path.name}")
     raw = txt_path.read_text(encoding="utf-8", errors="replace")
     blocks = parse_file_blocks(raw)
     if not blocks:
         print("  未解析到标准 `---- FILE: ... ----` 代码块，跳过处理。")
-        return
+        return False
 
     planned: list[tuple[str, Path, str]] = []
     for rel, body in blocks:
@@ -90,7 +205,7 @@ def process_txt_file(txt_path: Path, repo_root: Path, outbox: Path, run_backtest
             target = resolve_safe_target(repo_root, rel)
         except ValueError as err:
             print(f"  [安全拦截] {err}")
-            return
+            return False
         status = "覆盖" if target.exists() else "新增"
         print(f"  - [{status}] {rel} ({len(body.splitlines())} 行)")
         planned.append((rel, target, body))
@@ -98,12 +213,12 @@ def process_txt_file(txt_path: Path, repo_root: Path, outbox: Path, run_backtest
     ans = input("\n确认写入以上文件并自动运行验证测试？[y/N]: ").strip().lower()
     if ans not in ("y", "yes"):
         print("  已取消写入。")
-        return
+        return False
 
     ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_dir = BACKUP_ROOT / ts
+    backup_dir = repo_root / ".local_sync_backups" / ts
     report_lines = [
-        f"PA_Agent 本地同步与自动验收报告 ({ts})",
+        f"{repo_root.name} 本地同步与自动验收报告 ({ts})",
         f"来源文件: {txt_path.name}",
         f"仓库路径: {repo_root}",
         "=" * 72,
@@ -161,17 +276,24 @@ def process_txt_file(txt_path: Path, repo_root: Path, outbox: Path, run_backtest
             rc2, out2 = run_cmd(["git", "push"], repo_root)
             print(f"  git commit (exit={rc1}): {out1[:120]}")
             print(f"  git push   (exit={rc2}): {out2[:120]}")
+    return True
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="PA_Agent Local .txt Inbox Sync & Test Helper")
-    parser.add_argument("--repo", type=Path, default=ROOT, help="Path to local PA_Agent repository")
+    parser = argparse.ArgumentParser(description="PA_Agent Local .txt Inbox Sync & Auto-Snapshot Helper")
+    parser.add_argument("--repo", type=Path, default=ROOT, help="Path to local repository")
     parser.add_argument("--inbox", type=Path, default=DEFAULT_INBOX, help="Folder to watch for .txt bundles")
-    parser.add_argument("--outbox", type=Path, default=DEFAULT_OUTBOX, help="Folder for generated test_report_*.txt")
+    parser.add_argument("--outbox", type=Path, default=DEFAULT_OUTBOX, help="Folder for reports & latest code snapshot")
     parser.add_argument("--run-backtest", action="store_true", help="Also run 3-year 5m backtest after applying")
     parser.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds")
+    parser.add_argument("--max-file-kb", type=int, default=300, help="Max single file size (KB) included in snapshot")
+    parser.add_argument("--no-snapshot", action="store_true", help="Disable automatic latest-code .txt snapshot")
+    parser.add_argument("--snapshot-once", action="store_true", help="Generate latest-code .txt snapshot once and exit")
     parser.add_argument("--dry-parse", type=Path, default=None, help="Dry-run parse a single .txt file and exit")
     args = parser.parse_args()
+
+    repo_root = args.repo.resolve()
+    max_bytes = max(16, args.max_file_kb) * 1024
 
     if args.dry_parse:
         blocks = parse_file_blocks(args.dry_parse.read_text(encoding="utf-8", errors="replace"))
@@ -180,18 +302,42 @@ def main() -> None:
             print(f"  - {rel} ({len(body.splitlines())} lines)")
         return
 
+    if args.snapshot_once:
+        snap_path, count, total_bytes = build_code_snapshot(repo_root, args.outbox, max_bytes)
+        print(f"[快照已生成] {snap_path} ({count} 个文件, {total_bytes / 1024:.1f} KB)")
+        return
+
     args.inbox.mkdir(parents=True, exist_ok=True)
     args.outbox.mkdir(parents=True, exist_ok=True)
-    print(f"PA_Agent 本地同步助手已启动（Ctrl+C 退出）")
-    print(f"  仓库目录: {args.repo}")
+    print("PA_Agent 本地双向同步助手已启动（Ctrl+C 退出）")
+    print(f"  仓库目录: {repo_root}")
     print(f"  收件箱  : {args.inbox}  （把网页端下载的 .txt 方案拖进这里）")
-    print(f"  报告箱  : {args.outbox} （测试报告自动生成到这里）")
+    print(f"  报告/快照箱: {args.outbox} （测试报告与最新代码快照自动生成到这里）")
+
+    last_fp: tuple[tuple[str, int, int], ...] | None = None
+    if not args.no_snapshot:
+        files = collect_repo_snapshot_files(repo_root, max_bytes)
+        snap_path, count, total_bytes = build_code_snapshot(repo_root, args.outbox, max_bytes, files)
+        last_fp = snapshot_fingerprint(files)
+        print(f"  [初始快照] {snap_path.name} ({count} 个文件, {total_bytes / 1024:.1f} KB)")
 
     try:
         while True:
+            # 1) Check inbox for incoming .txt bundles
             txts = sorted(p for p in args.inbox.glob("*.txt") if p.is_file())
             for p in txts:
-                process_txt_file(p, args.repo, args.outbox, args.run_backtest)
+                process_txt_file(p, repo_root, args.outbox, args.run_backtest)
+
+            # 2) Auto-refresh latest code snapshot whenever PyCharm saves any file
+            if not args.no_snapshot:
+                files = collect_repo_snapshot_files(repo_root, max_bytes)
+                fp = snapshot_fingerprint(files)
+                if fp != last_fp:
+                    snap_path, count, total_bytes = build_code_snapshot(repo_root, args.outbox, max_bytes, files)
+                    last_fp = fp
+                    now_t = dt.datetime.now().strftime("%H:%M:%S")
+                    print(f"[{now_t}] [快照已更新] {snap_path.name} ({count} 个文件, {total_bytes / 1024:.1f} KB)")
+
             time.sleep(args.interval)
     except KeyboardInterrupt:
         print("\n已停止监听。")
